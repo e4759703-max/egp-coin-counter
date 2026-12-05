@@ -11,8 +11,19 @@ android {
         applicationId = "com.egp.coins"
         minSdk = 28
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
+    }
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("../keystore/egp.jks")
+            storePassword = "egpcoins123"
+            keyAlias = "egp"
+            keyPassword = "egpcoins123"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("fixed") }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

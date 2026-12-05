@@ -133,3 +133,93 @@ class Detector(context: Context) {
         const val CONF = 0.45f
     }
 }
+
+
+fun boxIou(a: RectF, b: RectF): Float {
+    val l = max(a.left, b.left)
+    val t = max(a.top, b.top)
+    val r = min(a.right, b.right)
+    val bt = min(a.bottom, b.bottom)
+    val inter = max(0f, r - l) * max(0f, bt - t)
+    val union = a.width() * a.height() + b.width() * b.height() - inter
+    return if (union <= 0f) 0f else inter / union
+}
+
+data class Obj(val label: String, val conf: Float, val box: RectF)
+
+object CocoAr {
+    // 90 خانة بنفس ترتيب خريطة COCO في النموذج، والفارغ = غير مستخدم
+    val names = arrayOf(
+        "شخص", "دراجة", "سيارة", "موتوسيكل", "طائرة", "أتوبيس", "قطار", "عربية نقل", "مركب", "إشارة مرور",
+        "صنبور حريق", "", "علامة وقوف", "عداد انتظار", "مقعد", "طائر", "قطة", "كلب", "حصان", "خروف",
+        "بقرة", "فيل", "دب", "حمار وحشي", "زرافة", "", "شنطة ظهر", "شمسية", "", "",
+        "شنطة يد", "رباط عنق", "شنطة سفر", "فريسبي", "زلاجات", "لوح تزلج", "كرة", "طائرة ورقية", "مضرب بيسبول", "قفاز بيسبول",
+        "لوح تزلج بعجل", "لوح ركمجة", "مضرب تنس", "زجاجة", "", "كأس", "كوب", "شوكة", "سكينة", "معلقة",
+        "طبق عميق", "موز", "تفاح", "ساندوتش", "برتقال", "بروكلي", "جزر", "هوت دوج", "بيتزا", "دونات",
+        "كيك", "كرسي", "كنبة", "نبات", "سرير", "", "ترابيزة", "", "", "مرحاض",
+        "", "تلفزيون", "لاب توب", "ماوس", "ريموت", "كيبورد", "موبايل", "ميكروويف", "فرن", "محمصة",
+        "حوض", "ثلاجة", "", "كتاب", "ساعة", "مزهرية", "مقص", "دبدوب", "سشوار", "فرشة أسنان"
+    )
+}
+
+class ObjectDetector(context: Context) {
+
+    private val interpreter: Interpreter
+    private val size: Int
+
+    init {
+        val bytes = context.assets.open("objects.tflite").use { it.readBytes() }
+        val buf = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+        buf.put(bytes)
+        buf.rewind()
+        val options = Interpreter.Options()
+        options.setNumThreads(4)
+        interpreter = Interpreter(buf, options)
+        size = interpreter.getInputTensor(0).shape()[1]
+    }
+
+    fun detect(src: Bitmap): List<Obj> {
+        val scaled = Bitmap.createScaledBitmap(src, size, size, true)
+        val pixels = IntArray(size * size)
+        scaled.getPixels(pixels, 0, size, 0, 0, size, size)
+        val input = ByteBuffer.allocateDirect(size * size * 3).order(ByteOrder.nativeOrder())
+        for (p in pixels) {
+            input.put(((p shr 16) and 0xFF).toByte())
+            input.put(((p shr 8) and 0xFF).toByte())
+            input.put((p and 0xFF).toByte())
+        }
+        input.rewind()
+
+        val boxes = Array(1) { Array(25) { FloatArray(4) } }
+        val o1 = Array(1) { FloatArray(25) }
+        val o2 = Array(1) { FloatArray(25) }
+        val cnt = FloatArray(1)
+        val outputs = HashMap<Int, Any>()
+        outputs[0] = boxes
+        outputs[1] = o1
+        outputs[2] = o2
+        outputs[3] = cnt
+        interpreter.runForMultipleInputsOutputs(arrayOf<Any>(input), outputs)
+
+        var classes = o1[0]
+        var scores = o2[0]
+        if (classes.max() <= 1f && scores.max() > 1f) { val t = classes; classes = scores; scores = t }
+
+        val w = src.width.toFloat()
+        val h = src.height.toFloat()
+        val n = min(cnt[0].toInt(), 25)
+        val res = ArrayList<Obj>()
+        for (i in 0 until n) {
+            if (scores[i] < OBJ_CONF) continue
+            val name = CocoAr.names.getOrNull(classes[i].toInt()) ?: continue
+            if (name.isEmpty()) continue
+            val b = boxes[0][i]
+            res.add(Obj(name, scores[i], RectF(b[1] * w, b[0] * h, b[3] * w, b[2] * h)))
+        }
+        return res
+    }
+
+    companion object {
+        const val OBJ_CONF = 0.40f
+    }
+}

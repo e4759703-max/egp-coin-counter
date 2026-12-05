@@ -1,6 +1,7 @@
 package com.egp.coins
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -9,6 +10,7 @@ import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -31,6 +33,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -43,6 +46,7 @@ import java.text.DecimalFormatSymbols
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.max
+import kotlin.math.min
 
 private const val MATCH = -1
 private const val WRAP = -2
@@ -63,12 +67,16 @@ class MainActivity : ComponentActivity() {
     private var bitmap: Bitmap? = null
     private var speech = ""
     private var busy = false
+    private var lastLive = 0L
+    private val objDetector by lazy { ObjectDetector(applicationContext) }
 
     private lateinit var root: LinearLayout
     private lateinit var stage: FrameLayout
     private lateinit var previewView: PreviewView
     private lateinit var imageView: ImageView
     private lateinit var hint: TextView
+    private lateinit var overlay: BoxOverlay
+    private lateinit var liveText: TextView
     private lateinit var resultScroll: ScrollView
     private lateinit var resultText: TextView
     private lateinit var buttons: LinearLayout
@@ -221,9 +229,23 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             setPadding(dp(24), dp(24), dp(24), dp(24))
         }
+        overlay = BoxOverlay(this)
+        liveText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = rounded(Color.argb(210, 0, 0, 0), 20)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            visibility = View.GONE
+        }
         stage.addView(previewView, FrameLayout.LayoutParams(MATCH, MATCH))
+        stage.addView(overlay, FrameLayout.LayoutParams(MATCH, MATCH))
         stage.addView(imageView, FrameLayout.LayoutParams(MATCH, MATCH))
         stage.addView(hint, FrameLayout.LayoutParams(MATCH, MATCH))
+        stage.addView(liveText, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
+            setMargins(dp(10), dp(10), dp(10), dp(10))
+        })
         root.addView(stage, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         resultScroll = ScrollView(this).apply {
@@ -267,6 +289,8 @@ class MainActivity : ComponentActivity() {
         previewView.visibility = if (state == S.CAMERA) View.VISIBLE else View.GONE
         imageView.visibility = if (state == S.PHOTO || state == S.RESULT) View.VISIBLE else View.GONE
         hint.visibility = if (state == S.HOME) View.VISIBLE else View.GONE
+        overlay.visibility = if (state == S.CAMERA) View.VISIBLE else View.GONE
+        liveText.visibility = if (state == S.CAMERA) View.VISIBLE else View.GONE
         resultScroll.visibility = if (state == S.RESULT) View.VISIBLE else View.GONE
         buttons.removeAllViews()
         when (state) {
@@ -305,9 +329,12 @@ class MainActivity : ComponentActivity() {
             return
         }
         state = S.CAMERA
+        lastLive = 0L
+        overlay.clear()
+        liveText.text = "جاري التحليل..."
         render()
         startCamera()
-        say("الكاميرا مفتوحة. وجّه الهاتف نحو العملات. ثم اضغط مرتين لالتقاط الصورة.")
+        say("الكاميرا مفتوحة وتحلل كل ثانيتين. اضغط مرتين لتصوير وعد العملات بالصوت.")
     }
 
     private fun startCamera() {
@@ -322,8 +349,13 @@ class MainActivity : ComponentActivity() {
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     .build()
                 imageCapture = capture
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .build()
+                analysis.setAnalyzer(bg) { image -> analyze(image) }
                 p.unbindAll()
-                p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
+                p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture, analysis)
             } catch (e: Exception) {
                 toast("تعذر تشغيل الكاميرا: ${e.message}")
             }
@@ -356,6 +388,50 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread { busy = false; say("تعذر التقاط الصورة"); toast(exception.message ?: "خطأ") }
             }
         })
+    }
+
+    // ---------- التحليل المباشر (كل ثانيتين، عرض فقط بدون نطق) ----------
+
+    private fun analyze(image: ImageProxy) {
+        val now = System.currentTimeMillis()
+        if (state != S.CAMERA || busy || now - lastLive < 2000) {
+            image.close()
+            return
+        }
+        lastLive = now
+        try {
+            val bmp = limit(rotate(image.toBitmap(), image.imageInfo.rotationDegrees), 1024)
+            val coins = detector.detect(bmp)
+            val objs = objDetector.detect(bmp).filter { o -> coins.none { c -> boxIou(o.box, c.box) > 0.3f } }
+            runOnUiThread { if (state == S.CAMERA && !busy) showLive(bmp.width, bmp.height, coins, objs) }
+        } catch (e: Throwable) {
+            runOnUiThread { if (state == S.CAMERA) liveText.text = "خطأ في التحليل: ${e.message}" }
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun showLive(fw: Int, fh: Int, coins: List<Det>, objs: List<Obj>) {
+        val items = ArrayList<Pair<String, RectF>>()
+        for (c in coins) items.add(Pair(Denoms.names[c.cls], c.box))
+        for (o in objs) items.add(Pair(o.label, o.box))
+        overlay.set(fw, fh, items)
+
+        val lines = ArrayList<String>()
+        if (coins.isNotEmpty()) {
+            var total = 0.0
+            for (c in coins) total += Denoms.values[c.cls]
+            val g = coins.groupBy { it.cls }.toList().sortedByDescending { Denoms.values[it.first] }
+                .joinToString("، ") { "${it.second.size} × ${Denoms.names[it.first]}" }
+            lines.add("عملات: ${coins.size}  |  المجموع: ${fmt(total)} جنيه")
+            lines.add(g)
+        }
+        if (objs.isNotEmpty()) {
+            val g = objs.groupBy { it.label }.toList()
+                .joinToString("، ") { if (it.second.size > 1) "${it.first} × ${it.second.size}" else it.first }
+            lines.add("أشياء: $g")
+        }
+        liveText.text = if (lines.isEmpty()) "لا أرى شيئا واضحا" else lines.joinToString("\n")
     }
 
     // ---------- الصور ----------
@@ -480,5 +556,44 @@ class MainActivity : ComponentActivity() {
             c.drawText(label, d.box.left + stroke * 2, top + th - stroke * 1.5f, txt)
         }
         return out
+    }
+}
+
+
+private class BoxOverlay(ctx: Context) : View(ctx) {
+    private var fw = 0
+    private var fh = 0
+    private var items: List<Pair<String, RectF>> = emptyList()
+    private val boxP = Paint().apply { style = Paint.Style.STROKE; color = Color.WHITE; strokeWidth = 5f; isAntiAlias = true }
+    private val bgP = Paint().apply { style = Paint.Style.FILL; color = Color.BLACK }
+    private val txtP = Paint().apply { color = Color.WHITE; textSize = 34f; isAntiAlias = true; typeface = Typeface.DEFAULT_BOLD }
+
+    fun set(w: Int, h: Int, list: List<Pair<String, RectF>>) {
+        fw = w; fh = h; items = list
+        invalidate()
+    }
+
+    fun clear() {
+        items = emptyList()
+        invalidate()
+    }
+
+    override fun onDraw(c: Canvas) {
+        if (fw == 0 || fh == 0) return
+        val s = min(width.toFloat() / fw, height.toFloat() / fh)
+        val ox = (width - fw * s) / 2f
+        val oy = (height - fh * s) / 2f
+        for ((label, r) in items) {
+            val l = ox + r.left * s
+            val t = oy + r.top * s
+            val rr = ox + r.right * s
+            val b = oy + r.bottom * s
+            c.drawRect(l, t, rr, b, boxP)
+            val tw = txtP.measureText(label) + 16f
+            val th = txtP.textSize + 12f
+            val ty = if (t - th >= 0f) t - th else t
+            c.drawRect(l, ty, l + tw, ty + th, bgP)
+            c.drawText(label, l + 8f, ty + th - 10f, txtP)
+        }
     }
 }
